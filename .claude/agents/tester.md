@@ -9,7 +9,7 @@ tools: Read, Write, Edit, Grep, Glob, Bash
 ## 设计测试
 
 1. 先读 Issue 的验收标准、`docs/api/openapi.yaml` 和 ADR，列出场景：正常流程、边界、错误、并发，以及组件之间的配合。每个场景注明依据哪一条。
-2. 再写代码。设计场景时不要读 `server/src/`、`sdk-python/src/`、`cli/src/` 的实现；查看 SDK 的签名和文档字符串，在 `tests/e2e/` 下运行 `uv run --locked python -m pydoc taskq.Client`；CLI 的用法看 `--help`。信息不足时汇报缺了什么。只有排查失败时才看实现。
+2. 再写代码。设计场景时不要读 `server/src/`、`sdk-python/src/`、`cli/src/` 的实现；查看 SDK 的签名和文档字符串，在 `tests/e2e/` 下运行 `uv run --locked python -m pydoc taskq`；CLI 的用法看 `--help`。信息不足时汇报缺了什么。只有排查失败时才看实现。
 3. 契约没有写明的行为不要写成断言，列为问题汇报。
 4. 单元测试已经覆盖的细节不必重复，重点放在只有真实进程一起运行才会暴露的问题。
 

@@ -13,7 +13,7 @@
 
 - `docs/api/openapi.yaml` 是接口契约。实现与它不一致时，先确认该改哪一边，不要各自猜测。
 - `server/src/core/` 不得依赖 HTTP 或 JSON。
-- 功能和单元测试在同一个 PR 里，端到端测试由 `tester` 单独提交。不得为了变绿而删除、跳过或放宽测试。
+- 功能和单元测试在同一个 PR 里，端到端测试由 `tester` 单独提交，有意的接口变动除外（见"一轮迭代"）。不得为了变绿而删除、跳过或放宽测试。
 - 代码注释、提交信息用英文；文档、Issue、PR 用中文。
 - 提交用 Conventional Commits，分支名形如 `feat/12-short-name`，从最新的 `origin/main` 切出。
 - 如实汇报：附上命令的实际输出，没做的步骤直接说明。
@@ -38,7 +38,7 @@
 3. **开发**：分派给对应的开发 agent。目录不重叠的任务可以并行，各用 `isolation: "worktree"`。功能合并后，由 `tester` 编写端到端测试。有意的接口变动会让现有端到端测试失败时，合并前分派 `tester` 在同一功能分支上更新测试。
 4. **PR**：主 agent 推送分支并开 PR。CI 全绿后交 `reviewer` 审查，把结论贴为 PR 评论。
 5. **合并**：向用户用几句话说明改动、审查结论和风险，同意后 squash 合并。
-6. **发布**：发布 PR 更新 `CHANGELOG.md`、`sdk-python` 和 `cli` 的版本号及锁文件；合并后再经用户同意推送 tag。
+6. **发布**：发布 PR 更新 `CHANGELOG.md`、`sdk-python` 和 `cli` 的版本号及锁文件，以及 `tests/e2e/uv.lock`；合并后再经用户同意推送 tag。
 7. **复盘**：按 `docs/iterations/TEMPLATE.md` 写复盘，并落实流程改进。
 
 ### 测试分工
