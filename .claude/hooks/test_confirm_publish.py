@@ -34,7 +34,10 @@ class ConfirmPublishTest(unittest.TestCase):
             "gh pr \\\n  merge 12",
             "gh api -X PUT repos/owner/repo/pulls/12/merge",
             'gh api -X PUT "repos/owner/repo/pulls/$n/merge"',
+            "gh api -X POST repos/owner/repo/merges -f base=main -f head=x",
             "gh api graphql -f query='mutation { mergePullRequest(input: {}) { actor } }'",
+            "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { x } }'",
+            "gh api graphql -f query='mutation { enqueuePullRequest(input: {}) { actor } }'",
         ):
             with self.subTest(command):
                 verdict, reason = decision(command)
@@ -51,12 +54,21 @@ class ConfirmPublishTest(unittest.TestCase):
             "git push origin :v0.1.0",
             "git push --tags",
             "git push --follow-tags origin main",
+            "git push --mirror",
+            "git push origin tags/v0.2.0",
             "git -C repo push origin v0.2.0",
+            'git -C "my repo" push origin v0.2.0',
             'git push origin "$TAG"',
             "git tag -a v0.2.0 -m x && git push -q origin v0.2.0",
             "gh release create v0.2.0 --notes x",
+            "gh release new v0.2.0",
+            "gh release edit v0.2.0 --draft=false",
             "gh api repos/owner/repo/releases -f tag_name=v0.2.0",
+            """echo '{"tag_name": "v0.2.0"}' | gh api repos/owner/repo/releases --input -""",
             "gh api repos/owner/repo/git/refs -f ref=refs/tags/v0.2.0 -f sha=abc",
+            "gh api repos/owner/repo/git/refs \\\n  -f sha=abc \\\n  -f ref=refs/tags/v0.2.0",
+            """gh api repos/o/r/git/refs --input - <<'E'\n{"ref": "refs/tags/v0.2.0"}\nE""",
+            "gh api -X PATCH repos/owner/repo/git/refs/tags/v0.2.0 -f sha=abc",
         ):
             with self.subTest(command):
                 verdict, reason = decision(command)
@@ -83,6 +95,17 @@ class ConfirmPublishTest(unittest.TestCase):
         ):
             with self.subTest(command):
                 self.assertIsNone(decision(command))
+
+    def test_settings_run_this_hook_for_bash(self):
+        root = HOOK.parents[2]
+        settings = json.loads((root / ".claude/settings.json").read_text())
+        (entry,) = settings["hooks"]["PreToolUse"]
+        # "Bash" also covers shell commands of the Monitor tool, but not its WebSocket input.
+        self.assertEqual(entry["matcher"], "Bash")
+        (hook,) = entry["hooks"]
+        (script,) = hook["args"]
+        self.assertEqual(Path(script.replace("${CLAUDE_PROJECT_DIR}", str(root))), HOOK)
+        self.assertEqual(hook["onFailure"], "block")
 
     def test_unreadable_input_fails(self):
         # With "onFailure": "block" in settings.json, a failure blocks the command.

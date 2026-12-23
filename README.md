@@ -52,12 +52,17 @@ just run
 
 你只需要和主 agent 对话，由它把工作分派给 `.claude/agents/` 中的子 agent。规则见 [CLAUDE.md](CLAUDE.md)，计划见[路线图](docs/roadmap.md)。
 
-合并 PR 和发布前，Claude Code 会弹窗请你确认，由 `.claude/hooks/confirm_publish.py` 触发，需要 Claude Code 2.1.314 以上和 `python3`。它检查整条命令的文字，所以仅仅提到这些命令时也可能弹窗。
+合并 PR 和发布前，Claude Code 会弹窗请你确认，由 `.claude/hooks/confirm_publish.py` 触发，需要 Claude Code 2.1.314 以上和 `python3`。它检查整条命令的文字，所以仅仅提到这些命令时，或推送分支的命令中含有变量时，也会弹窗。
 
 它只防止 agent 忘记规则，**不是安全边界**。已知绕过方式：
 
-- 把命令放进脚本文件或 git、gh 别名，或用变量拼出命令
+- 把命令放进脚本文件或 git、gh 别名，用变量或 `xargs` 拼出命令，或从文件读取请求内容
 - 不经过 Bash 工具，例如在浏览器或终端面板中操作
 - 修改或停用 hook 本身
+
+另外两种情况需要留意：
+
+- 从没有这个 hook 的旧分支或旧 worktree 启动会话时，不会弹窗，也没有提示。
+- 缺少 `python3` 或 hook 出错时，会拦下所有 Bash 命令，直到修好为止。
 
 要真正防住，需要让 agent 使用独立的 GitHub 账号，并要求你批准才能合并。
