@@ -10,6 +10,11 @@ option(TASKQ_BUILD_TESTS "Build unit tests" ON)
 set(TASKQ_SANITIZE "" CACHE STRING "Sanitizers to enable, e.g. address,undefined")
 
 if(TASKQ_SANITIZE)
+  if(APPLE)
+    # Without optimization, instrumented json::dump() needs about 5 KiB of stack per nesting level.
+    # The 100 levels the API allows then overflow the 512 KiB thread stacks of macOS.
+    add_compile_options(-O1)
+  endif()
   add_compile_options(-fsanitize=${TASKQ_SANITIZE} -fno-omit-frame-pointer
                       -fno-sanitize-recover=all)
   add_link_options(-fsanitize=${TASKQ_SANITIZE})
@@ -35,7 +40,7 @@ add_library(taskq_options INTERFACE)
 target_compile_options(taskq_options INTERFACE -Wall -Wextra -Wpedantic -Werror)
 
 # Queue logic. Must not depend on HTTP or JSON.
-add_library(taskq_core src/core/job.cpp)
+add_library(taskq_core src/core/job.cpp src/core/job_id.cpp src/core/job_queue.cpp)
 target_include_directories(taskq_core PUBLIC src)
 target_link_libraries(taskq_core PRIVATE taskq_options)
 
@@ -57,7 +62,9 @@ if(TASKQ_BUILD_TESTS)
 
   enable_testing()
   include(GoogleTest)
-  add_executable(taskq_tests tests/job_test.cpp tests/routes_test.cpp)
+  add_executable(taskq_tests
+    tests/allocation_failure.cpp tests/job_id_test.cpp tests/job_queue_test.cpp tests/job_test.cpp
+    tests/routes_test.cpp)
   target_link_libraries(taskq_tests PRIVATE
     taskq_http nlohmann_json::nlohmann_json GTest::gtest_main taskq_options)
   gtest_discover_tests(taskq_tests)
