@@ -1,7 +1,65 @@
 openapi: 3.1.0
 info:
   title: taskq API
-  version: 0.0.0
+  version: 0.1.0
+  description: |
+    An in-memory job queue. Clients submit jobs; workers claim them and report the outcome.
+
+    ## Job lifecycle
+
+    `queued -> running -> succeeded | failed`
+
+    - Submitting creates a `queued` job. Claiming moves it to `running`.
+    - Completing moves a `running` job to `succeeded`; failing moves it to `failed`.
+    - No other transition exists. A job whose worker dies stays `running`.
+    - Jobs are kept until the server process exits, and are lost when it does.
+
+    ## Requests
+
+    - Request bodies are JSON (RFC 8259) in UTF-8. Clients must send
+      `Content-Type: application/json` and must not compress the body. The server does not
+      check `Content-Type`; behaviour with any other value is unspecified.
+    - Unknown request fields and query parameters are ignored: not rejected, stored or echoed.
+    - A required field must be present. `null` counts as present, and is valid only where the
+      schema allows any JSON value.
+    - Only `GET` is safe to retry. If the response to a `POST` is lost, the change may already
+      have been applied.
+
+    ## Checks and their order
+
+    The first check that fails decides the response. A failed request changes nothing.
+
+    1. The method is `GET` or `POST`, and no operation matches the method and path: 404
+       `route_not_found`, never 405. Other methods, and paths with a trailing or
+       percent-encoded slash, are unspecified.
+    2. The body is larger than 1048576 bytes: 413 `payload_too_large`. Exactly 1048576 is
+       accepted. The server may close the connection without reading the rest of the body, so
+       a client may see a connection error instead of the 413.
+    3. The body cannot be parsed: 400 `invalid_json`. This covers an empty body, malformed
+       JSON, a raw NUL byte anywhere, invalid UTF-8, unpaired surrogate escapes, numbers too
+       large for a double, and nesting deeper than 100 levels. The outermost value is level 1 if
+       it is an object or array, and each object or array inside another adds one level. A
+       leading byte order mark is unspecified.
+    4. The body does not match the request schema: 400 `invalid_request`. This covers a body
+       that is not an object, a missing field, a wrong type and a violated constraint.
+    5. No job has the given id: 404 `job_not_found`.
+    6. The job is not in the required state: 409 `invalid_state`.
+
+    ## Responses
+
+    - Every response with a body is `application/json`. Every error listed in this document has
+      an `Error` body.
+    - Clients must ignore unknown response fields, so that fields can be added later.
+    - Failures below this contract, such as malformed HTTP or a server bug (5xx), may have an
+      empty or non-JSON body. Clients must report these as errors too.
+
+    ## JSON values
+
+    `payload` and `result` can be any JSON value, including `null`. The server returns an equal
+    value, but not necessarily the same text: whitespace, object key order and number formatting
+    may change. Integers from -2^63 to 2^64-1 written without a fraction or exponent are exact;
+    other numbers are stored as doubles.
+    If an object repeats a key, the last value wins.
 servers:
   - url: http://127.0.0.1:8080
 paths:
@@ -20,3 +78,341 @@ paths:
                 properties:
                   status:
                     const: ok
+  /v1/jobs:
+    post:
+      operationId: submitJob
+      summary: Submit a job
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitRequest"
+            examples:
+              object:
+                value: { type: email.send, payload: { to: ada@example.com } }
+              nullPayload:
+                value: { type: cache.clear, payload: null }
+      responses:
+        "201":
+          description: The job was created and is `queued`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+              examples:
+                queued:
+                  $ref: "#/components/examples/QueuedJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /v1/jobs/{id}:
+    get:
+      operationId: getJob
+      summary: Get a job
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: The job in its current state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+              examples:
+                queued:
+                  $ref: "#/components/examples/QueuedJob"
+                running:
+                  $ref: "#/components/examples/RunningJob"
+                succeeded:
+                  $ref: "#/components/examples/SucceededJob"
+                failed:
+                  $ref: "#/components/examples/FailedJob"
+        "404":
+          $ref: "#/components/responses/JobNotFound"
+  /v1/jobs/claim:
+    post:
+      operationId: claimJob
+      summary: Claim the oldest queued job of the given types
+      description: |
+        Atomically picks the `queued` job that was submitted first among those whose `type` is in
+        `types`, and moves it to `running`. A job submitted after the response to another
+        submission was received is always the later one. Each job is claimed at most once, even
+        by concurrent requests.
+
+        The server answers immediately and never waits for a job to arrive.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClaimRequest"
+            examples:
+              twoTypes:
+                value: { types: [email.send, cache.clear] }
+      responses:
+        "200":
+          description: The claimed job, now `running`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+              examples:
+                running:
+                  $ref: "#/components/examples/RunningJob"
+        "204":
+          description: No `queued` job has one of the given types. There is no body.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /v1/jobs/{id}/complete:
+    post:
+      operationId: completeJob
+      summary: Report that a running job succeeded
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteRequest"
+            examples:
+              object:
+                value: { result: { messageId: m-42 } }
+              nullResult:
+                value: { result: null }
+      responses:
+        "200":
+          description: The job, now `succeeded`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+              examples:
+                succeeded:
+                  $ref: "#/components/examples/SucceededJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/JobNotFound"
+        "409":
+          $ref: "#/components/responses/InvalidState"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /v1/jobs/{id}/fail:
+    post:
+      operationId: failJob
+      summary: Report that a running job failed
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FailRequest"
+            examples:
+              message:
+                value: { error: "SMTP server refused the connection" }
+      responses:
+        "200":
+          description: The job, now `failed`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+              examples:
+                failed:
+                  $ref: "#/components/examples/FailedJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/JobNotFound"
+        "409":
+          $ref: "#/components/responses/InvalidState"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+components:
+  parameters:
+    JobId:
+      name: id
+      in: path
+      required: true
+      description: |
+        A job id. Before sending, clients must reject an id that is empty, `.`, `..` or contains
+        `/`; the server's response to these is unspecified. Clients must percent-encode any other
+        id as a single path segment. If no job has it, the response is 404 `job_not_found`, never
+        a 400, even when it is not in the id format.
+      schema:
+        type: string
+  schemas:
+    JobId:
+      type: string
+      pattern: "^[0-9a-f]{32}$"
+      description: |
+        128 random bits generated by the server, as lowercase hex. Being random, ids do not repeat
+        after a restart. Clients must treat them as opaque strings.
+    JobType:
+      type: string
+      pattern: "^[A-Za-z0-9._-]{1,64}$"
+      description: |
+        Names the kind of work. Case-sensitive. Any matching name is accepted. The whole string
+        must match: a trailing newline is invalid, although `$` in Python's `re` allows one.
+    Job:
+      type: object
+      description: |
+        `result` is present only when `state` is `succeeded`, and `error` only when it is `failed`.
+        Otherwise the field is absent, not `null`: a `result` of `null` is a real result.
+      required: [id, type, state, payload]
+      properties:
+        id:
+          $ref: "#/components/schemas/JobId"
+        type:
+          $ref: "#/components/schemas/JobType"
+        state:
+          type: string
+          enum: [queued, running, succeeded, failed]
+        payload:
+          description: The submitted value; any JSON value.
+        result:
+          description: The value reported by the worker; any JSON value.
+        error:
+          type: string
+          description: The message reported by the worker. May be empty.
+      oneOf:
+        - properties:
+            state: { enum: [queued, running] }
+            result: false
+            error: false
+        - required: [result]
+          properties:
+            state: { const: succeeded }
+            error: false
+        - required: [error]
+          properties:
+            state: { const: failed }
+            result: false
+    SubmitRequest:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          $ref: "#/components/schemas/JobType"
+        payload:
+          description: Input for the worker; any JSON value.
+    ClaimRequest:
+      type: object
+      required: [types]
+      properties:
+        types:
+          type: array
+          minItems: 1
+          description: |
+            The job types this worker can handle. Order and duplicates have no effect. A type that
+            no job has is not an error.
+          items:
+            $ref: "#/components/schemas/JobType"
+    CompleteRequest:
+      type: object
+      required: [result]
+      properties:
+        result:
+          description: Output of the job; any JSON value. Send `null` if there is none.
+    FailRequest:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Why the job failed. May be empty.
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - invalid_json
+            - invalid_request
+            - route_not_found
+            - job_not_found
+            - invalid_state
+            - payload_too_large
+          description: |
+            For programs. Later versions may add codes; clients must then fall back to the HTTP
+            status.
+        message:
+          type: string
+          minLength: 1
+          description: For people. The wording is not part of the contract.
+  responses:
+    BadRequest:
+      description: The body cannot be parsed (`invalid_json`) or breaks the schema (`invalid_request`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            invalidJson:
+              value: { code: invalid_json, message: request body is not valid JSON }
+            invalidRequest:
+              value: { code: invalid_request, message: "missing required field: type" }
+    JobNotFound:
+      description: No job has this id (`job_not_found`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            jobNotFound:
+              value: { code: job_not_found, message: job not found }
+    InvalidState:
+      description: |
+        The job is not `running` (`invalid_state`): it was never claimed, or its outcome was
+        already reported. Repeating an identical report also gets this response.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            invalidState:
+              value: { code: invalid_state, message: "job is succeeded, expected running" }
+    PayloadTooLarge:
+      description: The body is larger than 1048576 bytes (`payload_too_large`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            payloadTooLarge:
+              value: { code: payload_too_large, message: request body exceeds 1048576 bytes }
+  examples:
+    QueuedJob:
+      value:
+        id: 3f2b8c1d9e4a4f60b7d5a1c2e3f40516
+        type: email.send
+        state: queued
+        payload: { to: ada@example.com }
+    RunningJob:
+      value:
+        id: 3f2b8c1d9e4a4f60b7d5a1c2e3f40516
+        type: email.send
+        state: running
+        payload: { to: ada@example.com }
+    SucceededJob:
+      value:
+        id: 3f2b8c1d9e4a4f60b7d5a1c2e3f40516
+        type: email.send
+        state: succeeded
+        payload: { to: ada@example.com }
+        result: { messageId: m-42 }
+    FailedJob:
+      value:
+        id: 3f2b8c1d9e4a4f60b7d5a1c2e3f40516
+        type: email.send
+        state: failed
+        payload: { to: ada@example.com }
+        error: SMTP server refused the connection
