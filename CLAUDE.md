@@ -13,7 +13,7 @@
 
 - `docs/api/openapi.yaml` 是接口契约。实现与它不一致时，先确认该改哪一边，不要各自猜测。
 - `server/src/core/` 不得依赖 HTTP 或 JSON。
-- 功能和测试在同一个 PR 里。不得为了变绿而删除、跳过或放宽测试。
+- 功能和单元测试在同一个 PR 里，端到端测试由 `tester` 单独提交，有意的接口变动除外（见"一轮迭代"）。不得为了变绿而删除、跳过或放宽测试。
 - 代码注释、提交信息用英文；文档、Issue、PR 用中文。
 - 提交用 Conventional Commits，分支名形如 `feat/12-short-name`，从最新的 `origin/main` 切出。
 - 如实汇报：附上命令的实际输出，没做的步骤直接说明。
@@ -35,11 +35,21 @@
 
 1. **规划**：`architect` 给出范围和验收标准，用户确认后建 Milestone 和 Issue。
 2. **设计**：`architect` 更新契约，必要时写 ADR，作为单独的 PR 先合并。
-3. **开发**：分派给对应的开发 agent。目录不重叠的任务可以并行，各用 `isolation: "worktree"`。
+3. **开发**：分派给对应的开发 agent。目录不重叠的任务可以并行，各用 `isolation: "worktree"`。功能合并后，由 `tester` 编写端到端测试。有意的接口变动会让现有端到端测试失败时，合并前分派 `tester` 在同一功能分支上更新测试。
 4. **PR**：主 agent 推送分支并开 PR。CI 全绿后交 `reviewer` 审查，把结论贴为 PR 评论。
 5. **合并**：向用户用几句话说明改动、审查结论和风险，同意后 squash 合并。
-6. **发布**：发布 PR 更新 `CHANGELOG.md`、`sdk-python` 和 `cli` 的版本号及锁文件；合并后再经用户同意推送 tag。
+6. **发布**：发布 PR 更新 `CHANGELOG.md`、`sdk-python` 和 `cli` 的版本号及锁文件，以及 `tests/e2e/uv.lock`；合并后再经用户同意推送 tag。
 7. **复盘**：按 `docs/iterations/TEMPLATE.md` 写复盘，并落实流程改进。
+
+### 测试分工
+
+| 工作 | 负责方 |
+|---|---|
+| 确定验收标准 | 用户确认，`architect` 起草 |
+| 单元测试 | 写代码的开发 agent |
+| 端到端测试 | `tester`，依据契约和验收标准编写，不参考实现 |
+| 判断测试是否有效 | `reviewer` |
+| 决定能否合并的执行结果 | CI，不以 agent 的自述为准 |
 
 ### 分派
 
@@ -49,11 +59,14 @@
 |---|---|
 | `architect` | `docs/` |
 | `cpp-dev` | `server/` |
-| `python-dev` | `sdk-python/`、`tests/e2e/` |
+| `python-dev` | `sdk-python/` |
 | `rust-dev` | `cli/` |
+| `tester` | `tests/e2e/` |
 | `devops` | `.github/`、`docker/`、`justfile` |
 | `reviewer` | 无 |
 
 - 目录边界靠约定而非强制，收到结果后用 `git diff --stat` 核对。
+- 唯一的例外：只因 SDK 的依赖或版本变化而需要更新 `tests/e2e/uv.lock` 时，由 `python-dev` 在同一个 PR 中用 `uv lock` 更新。
+- `tester` 发现的缺陷先建 Issue，再分派给对应的开发 agent，不要让 `tester` 自己修。修复合并后，`tester` 的分支同步 `main` 并重跑，变绿后再合并。
 - 审查不通过就退回原开发 agent。同一问题退回两次仍未解决，上报用户。
 - 子 agent 提出的、需要用户决定的问题，由主 agent 转达，不要代为决定。
