@@ -25,7 +25,8 @@ def test_stopping_worker_finishes_its_job_and_takes_no_other(
     release.touch()
 
     assert worker.process.wait(timeout=10) == 0
-    assert cli.get(current)["result"] == "released"
+    job = cli.get(current)
+    assert (job["state"], job.get("result")) == ("succeeded", "released"), job
     assert cli.get(waiting)["state"] == "queued"
 
     start_worker({hold: "hold"})
@@ -57,12 +58,13 @@ def test_worker_survives_a_job_finished_by_someone_else(
     worker.wait_started(overtaken)
 
     client.complete(overtaken, "first")
-    release.touch()  # Both reports of the worker now get a 409.
+    release.touch()  # The worker's report now gets a 409.
 
     following = cli.submit(hold, str(release))["id"]
-    assert cli.wait_finished(following)["result"] == "released"
+    job = cli.wait_finished(following)
+    assert (job["state"], job.get("result")) == ("succeeded", "released"), job
     job = cli.get(overtaken)
-    assert (job["state"], job["result"]) == ("succeeded", "first")
+    assert (job["state"], job.get("result")) == ("succeeded", "first"), job
 
 
 def test_worker_reconnects_after_a_server_restart(server: Server, start_worker) -> None:
@@ -88,7 +90,8 @@ def test_worker_reconnects_after_a_server_restart(server: Server, start_worker) 
     server.start()
 
     after = cli.submit(echo, "after")["id"]
-    assert cli.wait_finished(after)["result"] == "after"
+    job = cli.wait_finished(after)
+    assert (job["state"], job.get("result")) == ("succeeded", "after"), job
     assert worker.started() == [before, after]
     # Jobs are lost with the server process.
     result = cli("get", before)

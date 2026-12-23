@@ -109,7 +109,8 @@ def test_oversized_result_fails_the_job_and_worker_carries_on(cli, start_worker)
     assert job["state"] == "failed"
     assert job["error"].startswith("result could not be reported: ")
     assert "result" not in job
-    assert cli.wait_finished(following["id"])["result"] == "xxx"
+    job = cli.wait_finished(following["id"])
+    assert (job["state"], job.get("result")) == ("succeeded", "xxx"), job
 
 
 def test_oversized_submission_creates_nothing(client: Client) -> None:
@@ -162,18 +163,33 @@ def test_concurrent_workers_run_each_job_exactly_once(
     held = [cli.submit(hold, str(release))["id"] for _ in workers]
     wait_until(lambda: all(worker.started() for worker in workers), "every worker to be busy")
     with Client(server_url) as client:
-        batch = {client.submit(echo, i).id: i for i in range(100)}
+        batch = {client.submit(echo, i).id: i for i in range(500)}
         release.touch()
-        batch |= {client.submit(echo, i).id: i for i in range(100, 200)}
+        batch |= {client.submit(echo, i).id: i for i in range(500, 1000)}
+
+        unfinished = dict.fromkeys(batch, "queued")
+        results = {}
 
         def finished() -> bool:
-            return all(client.get(job_id).state == "succeeded" for job_id in batch)
+            for job_id in list(unfinished):
+                job = client.get(job_id)
+                assert job.state != "failed", job
+                unfinished[job_id] = job.state
+                if job.state == "succeeded":
+                    results[job_id] = job.result
+                    del unfinished[job_id]
+            return not unfinished
 
-        wait_until(finished, "the batch to finish")
-        assert {job_id: client.get(job_id).result for job_id in batch} == batch
+        def progress() -> str:
+            sample = dict(list(unfinished.items())[:10])
+            return f"{len(unfinished)} of {len(batch)} jobs to finish, including {sample}"
+
+        wait_until(finished, progress, timeout=30)
+        assert results == batch
 
     for job_id in held:
-        assert cli.wait_finished(job_id)["result"] == "released"
+        job = cli.wait_finished(job_id)
+        assert (job["state"], job.get("result")) == ("succeeded", "released"), job
     starts = Counter(job_id for worker in workers for job_id in worker.started())
     assert starts == Counter([*held, *batch])
 

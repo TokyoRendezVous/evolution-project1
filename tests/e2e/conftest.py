@@ -24,12 +24,17 @@ def new_type(name: str) -> str:
     return f"{name}.{uuid.uuid4().hex}"
 
 
-def wait_until(condition: Callable[[], Any], what: str, timeout: float = 10) -> Any:
-    """Poll until `condition` returns something truthy, and return that."""
+def wait_until(
+    condition: Callable[[], Any], what: str | Callable[[], str], timeout: float = 10
+) -> Any:
+    """Poll until `condition` returns something truthy, and return that.
+
+    `what` describes the condition; pass a function to describe the state at the timeout.
+    """
     deadline = time.monotonic() + timeout
     while not (value := condition()):
         if time.monotonic() > deadline:
-            raise TimeoutError(f"timed out waiting for {what}")
+            raise TimeoutError(f"timed out waiting for {what if isinstance(what, str) else what()}")
         time.sleep(0.02)
     return value
 
@@ -99,11 +104,15 @@ class Cli:
         return self._job("get", job_id)
 
     def wait_finished(self, job_id: str) -> dict[str, Any]:
-        def finished() -> dict[str, Any] | None:
-            job = self.get(job_id)
-            return job if job["state"] in ("succeeded", "failed") else None
+        job: dict[str, Any] = {}
 
-        return wait_until(finished, f"job {job_id} to finish")
+        def finished() -> bool:
+            nonlocal job
+            job = self.get(job_id)
+            return job["state"] in ("succeeded", "failed")
+
+        wait_until(finished, lambda: f"job {job_id} to finish; it is {job['state']}")
+        return job
 
 
 class WorkerProcess:
