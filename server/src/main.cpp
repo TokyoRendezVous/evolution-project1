@@ -3,6 +3,7 @@
 #include <string>
 #include <string_view>
 
+#include "core/job_queue.hpp"
 #include "http/routes.hpp"
 
 namespace {
@@ -34,8 +35,9 @@ int main(int argc, char** argv) {
     }
   }
 
+  taskq::JobQueue queue;
   httplib::Server server;
-  taskq::register_routes(server);
+  taskq::register_routes(server, queue);
 
   if (!server.bind_to_port(host, port)) {
     std::cerr << "failed to bind " << host << ":" << port << "\n";
