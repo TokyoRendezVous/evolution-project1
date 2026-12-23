@@ -23,7 +23,7 @@ build-cli:
 
 # Run all unit tests
 [parallel]
-test: test-server test-python test-cli
+test: test-server test-python test-cli test-hooks
 
 test-server: build-server
     ctest --test-dir server/build/debug --output-on-failure
@@ -40,6 +40,10 @@ test-python:
 test-cli:
     cargo test --locked --manifest-path cli/Cargo.toml
 
+# Test the Claude Code hooks
+test-hooks:
+    python3 -m unittest discover -s .claude/hooks
+
 # Check formatting and lints
 [parallel]
 lint: lint-server lint-python lint-cli
@@ -50,6 +54,8 @@ lint-server:
 lint-python:
     cd sdk-python && uv run --locked ruff check . && uv run --locked ruff format --check .
     cd tests/e2e && uv run --locked ruff check . && uv run --locked ruff format --check .
+    cd sdk-python && uv run --locked ruff check --config pyproject.toml ../.claude/hooks
+    cd sdk-python && uv run --locked ruff format --check --config pyproject.toml ../.claude/hooks
 
 lint-cli:
     cargo fmt --check --manifest-path cli/Cargo.toml
@@ -60,6 +66,7 @@ fmt:
     clang-format -i {{cpp_sources}}
     cd sdk-python && uv run --locked ruff format .
     cd tests/e2e && uv run --locked ruff format .
+    cd sdk-python && uv run --locked ruff format --config pyproject.toml ../.claude/hooks
     cargo fmt --manifest-path cli/Cargo.toml
 
 # Run end-to-end tests against real binaries
