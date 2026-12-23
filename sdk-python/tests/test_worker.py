@@ -78,18 +78,41 @@ def test_run_without_handlers_sends_nothing() -> None:
     assert server.requests == []
 
 
+def test_run_without_handlers_is_rejected_even_after_stop() -> None:
+    worker = Worker(FakeServer().client())
+    worker.stop()
+    with pytest.raises(UsageError):
+        worker.run()
+
+
+def test_run_with_a_closed_client_is_a_usage_error() -> None:
+    server = FakeServer()
+    client = server.client()
+    worker = Worker(client)
+    worker.register("echo", boom)
+    client.close()
+    with pytest.raises(UsageError, match="closed"):
+        worker.run()
+    assert server.requests == []
+
+
 def test_register_rejects_invalid_and_duplicate_types() -> None:
     worker = Worker(FakeServer().client())
     worker.register("echo", boom)
-    for job_type in ("echo", "echo\n", ""):
+    worker.register("Az09._-" + "a" * 57, boom)
+    for job_type in ("echo", "echo\n", "", "a b", "é", "a" * 65):
         with pytest.raises(UsageError):
             worker.register(job_type, boom)
 
 
-@pytest.mark.parametrize("interval", [0, -1, math.nan, math.inf])
+@pytest.mark.parametrize("interval", [0, -1, math.nan, math.inf, threading.TIMEOUT_MAX * 2])
 def test_invalid_poll_interval_is_rejected(interval: float) -> None:
     with pytest.raises(UsageError):
         Worker(FakeServer().client(), poll_interval=interval)
+
+
+def test_longest_poll_interval_is_accepted() -> None:
+    Worker(FakeServer().client(), poll_interval=threading.TIMEOUT_MAX)
 
 
 def test_waits_the_poll_interval_when_there_is_no_job() -> None:
@@ -129,6 +152,28 @@ def test_error_text_is_always_sendable(char: str) -> None:
     assert body["error"].startswith("ValueError: ")
     assert body["error"].endswith("... (truncated)")
     assert len(json.dumps(body)) < 1_048_576
+
+
+def test_error_text_is_cut_after_10_000_characters() -> None:
+    def handler(job: Job) -> None:
+        raise ValueError("x" * job.payload)
+
+    longest = 10_000 - len("ValueError: ")
+    failed = ok("failed", error="")
+    sent = run(handler, ok(payload=longest), failed, ok(payload=longest + 1), failed)
+    kept = "ValueError: " + "x" * longest
+    assert reports(sent) == [
+        (FAIL, {"error": kept}),
+        (FAIL, {"error": kept + "... (truncated)"}),
+    ]
+
+
+def test_error_text_has_no_module_and_keeps_special_characters() -> None:
+    def handler(_: Job) -> None:
+        raise httpx.ReadError('a\n\t\0"\\é😀')
+
+    sent = run(handler, ok(), ok("failed", error=""))
+    assert reports(sent) == [(FAIL, {"error": 'ReadError: a\n\t\0"\\é😀'})]
 
 
 def test_surrogates_in_error_text_are_escaped() -> None:

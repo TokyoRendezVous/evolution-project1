@@ -1,6 +1,9 @@
+import json
 import math
 import pickle
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -276,6 +279,24 @@ def test_invalid_base_url_is_rejected(url: str) -> None:
 @pytest.mark.parametrize("url", ["http://[::1]:8080", "http://bücher.test", "http://a_b.test."])
 def test_unusual_but_valid_base_url_is_accepted(url: str) -> None:
     Client(url).close()
+
+
+def test_client_can_be_shared_between_threads() -> None:
+    threads = 8
+    all_in_flight = threading.Barrier(threads, timeout=5.0)
+
+    def echo(request: httpx.Request) -> httpx.Response:
+        all_in_flight.wait()
+        return httpx.Response(
+            201, json=job("queued", payload=json.loads(request.content)["payload"])
+        )
+
+    with (
+        Client("http://taskq.test", transport=httpx.MockTransport(echo)) as client,
+        ThreadPoolExecutor(threads) as pool,
+    ):
+        jobs = pool.map(lambda n: client.submit("echo", n), range(threads * 20))
+        assert [j.payload for j in jobs] == list(range(threads * 20))
 
 
 @every_call

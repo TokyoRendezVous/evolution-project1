@@ -24,9 +24,17 @@ class Worker:
     raises an `Exception` or `asyncio.CancelledError`, the job is reported as failed and the
     worker carries on.
 
+    **Error text.** The `error` of such a job is the exception's class name without its module,
+    and its message: `ValueError: boom`. It is the class name alone if the message is empty or
+    `str()` of the exception fails. The traceback is only logged by the worker, not sent. If the
+    text, class name included, is over 10,000 characters, it is cut there and `... (truncated)` is
+    appended. Unpaired surrogates are then replaced by escapes such as `\\ud800`; all other
+    characters are kept.
+
     If a result cannot be delivered, because it is not valid JSON, is too large or the request
-    fails, the worker reports the job as failed instead. The server ignores that second report if
-    the result did arrive.
+    fails, the worker reports the job as failed instead, with an `error` that starts with
+    `result could not be reported: `. The server ignores that second report if the result did
+    arrive.
 
     **Lost reports.** Reports are not retried. If the failure report is lost as well, the worker
     logs an error and moves on. Unless one of the reports was applied before its response was
@@ -35,7 +43,10 @@ class Worker:
     """
 
     def __init__(self, client: Client, *, poll_interval: float = 1.0) -> None:
-        """`poll_interval` is how many seconds to wait after finding no job or no server."""
+        """`poll_interval` is how many seconds to wait after finding no job or no server.
+
+        Raise `UsageError` if it is zero, negative, NaN or more than `threading.TIMEOUT_MAX`.
+        """
         if not 0 < poll_interval <= threading.TIMEOUT_MAX:
             raise UsageError(f"invalid poll_interval {poll_interval!r}: must be positive")
         self._client = client
@@ -46,7 +57,11 @@ class Worker:
         self._wakeup: queue.SimpleQueue[None] = queue.SimpleQueue()
 
     def register(self, job_type: str, handler: Handler) -> None:
-        """Run `handler` for jobs of this type. Each type can have only one handler."""
+        """Run `handler` for jobs of this type. Each type can have only one handler.
+
+        Raise `UsageError` if the type already has a handler, or is not 1 to 64 characters from
+        `A-Z a-z 0-9 . _ -`.
+        """
         check_job_type(job_type)
         if job_type in self._handlers:
             raise UsageError(f"job type {job_type!r} already has a handler")
@@ -64,13 +79,17 @@ class Worker:
     def run(self) -> None:
         """Process jobs until `stop` is called.
 
+        Raise `UsageError` if no handler is registered, even after `stop`. A `UsageError` while
+        polling, for example because the client is closed, is raised as well.
+
         Connection failures and 5xx responses while polling are logged, and polling continues.
         Any other `ApiError` while polling is raised, because it would not go away by itself.
 
         KeyboardInterrupt and SystemExit are never swallowed. If one interrupts a handler, the job
-        is first reported as failed, so that it does not stay `running`. If one arrives while the
-        result is being sent, no failure is reported and the job may stay `running`. To let the
-        current job finish on Ctrl-C, install a signal handler that calls `stop`.
+        is first reported as failed, so that it does not stay `running`; its `error` starts with
+        `worker interrupted: `. If one arrives while the result is being sent, no failure is
+        reported and the job may stay `running`. To let the current job finish on Ctrl-C, install
+        a signal handler that calls `stop`.
         """
         if not self._handlers:
             raise UsageError("no handlers registered")
