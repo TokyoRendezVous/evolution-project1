@@ -3,7 +3,7 @@ class TaskqError(Exception):
 
 
 class UsageError(TaskqError, ValueError):
-    """The SDK rejected the call itself. Nothing was sent to the server."""
+    """The call or the configuration is invalid. Nothing was sent to the server."""
 
 
 class TransportError(TaskqError):
@@ -31,3 +31,13 @@ class ApiError(TaskqError):
     def __str__(self) -> str:
         label = f"HTTP {self.status}" if self.code is None else f"HTTP {self.status} {self.code}"
         return f"{label}: {self.message}"
+
+
+def describe(exc: BaseException) -> str:
+    """Return the type and message of any exception, even one whose `__str__` raises."""
+    name = type(exc).__name__
+    try:
+        text = str(exc)
+    except Exception:
+        return name
+    return f"{name}: {text}" if text else name

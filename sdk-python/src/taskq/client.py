@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 import httpx
 
-from taskq.errors import ApiError, TransportError, UsageError
+from taskq.errors import ApiError, TransportError, UsageError, describe
 from taskq.job import Job
 
 _JOB_TYPE = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -30,9 +30,13 @@ class Client:
         timeout: float = 5.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._http = httpx.Client(
-            base_url=_check_base_url(base_url), timeout=timeout, transport=transport
-        )
+        url = _check_base_url(base_url)
+        try:
+            self._http = httpx.Client(base_url=url, timeout=timeout, transport=transport)
+        except (httpx.InvalidURL, ImportError, OSError, ValueError) as exc:
+            # Proxy and certificate settings from the environment, such as a SOCKS proxy without
+            # the package it needs, or a certificate file that does not exist.
+            raise UsageError(f"invalid HTTP configuration: {exc}") from exc
 
     def health(self) -> bool:
         """Return True if the server reports itself healthy."""
@@ -102,9 +106,12 @@ class Client:
     ) -> httpx.Response:
         content = None if body is None else _encode_json(body)
         headers = None if body is None else {"Content-Type": "application/json"}
+        if self._http.is_closed:
+            raise UsageError("client is closed")
         try:
             response = self._http.request(method, path, content=content, headers=headers)
-        except httpx.InvalidURL as exc:
+        except (httpx.InvalidURL, UnicodeError) as exc:
+            # UnicodeError: a proxy host that is not a valid name, found when resolving it.
             raise UsageError(f"invalid URL: {exc}") from exc
         except httpx.HTTPError as exc:
             raise TransportError(f"{method} {path}: {exc or type(exc).__name__}") from exc
@@ -123,9 +130,11 @@ def _check_base_url(base_url: str) -> httpx.URL:
     # httpx reports these only when a request is sent, where they look like connection errors.
     try:
         url = httpx.URL(base_url)
-    except httpx.InvalidURL as exc:
+        host = url.host  # Decodes punycode.
+        url.raw_host.decode("ascii").encode("idna")  # Resolving the name does the same.
+    except (httpx.InvalidURL, UnicodeError) as exc:
         raise UsageError(f"invalid base_url {base_url!r}: {exc}") from exc
-    if url.scheme not in ("http", "https") or not url.host or (url.port or 0) > 65535:
+    if url.scheme not in ("http", "https") or not host or (url.port or 0) > 65535:
         raise UsageError(f"invalid base_url {base_url!r}: expected http(s)://host[:port]")
     return url
 
@@ -146,7 +155,7 @@ def _encode_json(body: dict[str, Any]) -> bytes:
         text = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         return text.encode("utf-8")
     except Exception as exc:  # Serializing can run code of the caller's own classes.
-        raise UsageError(f"value cannot be sent as JSON: {exc}") from exc
+        raise UsageError(f"value cannot be sent as JSON: {describe(exc)}") from exc
 
 
 def _parse_json(response: httpx.Response) -> Any:

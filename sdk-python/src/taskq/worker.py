@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import queue
 import threading
@@ -5,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from taskq.client import Client, check_job_type
-from taskq.errors import ApiError, TaskqError, TransportError, UsageError
+from taskq.errors import ApiError, TaskqError, TransportError, UsageError, describe
 from taskq.job import Job
 
 type Handler = Callable[[Job], Any]
@@ -20,7 +21,8 @@ class Worker:
     """Claims jobs one at a time and runs the handler registered for their type.
 
     A handler receives the `Job` and returns its result, which can be any JSON value. If it
-    raises an `Exception`, the job is reported as failed and the worker carries on.
+    raises an `Exception` or `asyncio.CancelledError`, the job is reported as failed and the
+    worker carries on.
 
     If a result cannot be delivered, because it is not valid JSON, is too large or the request
     fails, the worker reports the job as failed instead. The server ignores that second report if
@@ -66,8 +68,9 @@ class Worker:
         Any other `ApiError` while polling is raised, because it would not go away by itself.
 
         KeyboardInterrupt and SystemExit are never swallowed. If one interrupts a handler, the job
-        is first reported as failed, so that it does not stay `running`. To let the current job
-        finish on Ctrl-C, install a signal handler that calls `stop`.
+        is first reported as failed, so that it does not stay `running`. If one arrives while the
+        result is being sent, no failure is reported and the job may stay `running`. To let the
+        current job finish on Ctrl-C, install a signal handler that calls `stop`.
         """
         if not self._handlers:
             raise UsageError("no handlers registered")
@@ -99,12 +102,13 @@ class Worker:
     def _process(self, job: Job) -> None:
         try:
             result = self._handlers[job.type](job)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            # CancelledError is a BaseException, but here it only means that the handler failed.
             logger.exception("job %s (%s) failed", job.id, job.type)
-            self._report_failure(job, _describe(exc))
+            self._report_failure(job, describe(exc))
             return
         except BaseException as exc:
-            self._report_failure(job, f"worker interrupted: {_describe(exc)}")
+            self._report_failure(job, f"worker interrupted: {describe(exc)}")
             raise
         try:
             self._client.complete(job.id, result)
@@ -123,15 +127,6 @@ class Worker:
             self._client.fail(job.id, _sanitize(error))
         except TaskqError as exc:
             logger.error("cannot report the failure of job %s: %s", job.id, exc)
-
-
-def _describe(exc: BaseException) -> str:
-    name = type(exc).__name__
-    try:
-        text = str(exc)
-    except Exception:
-        return name
-    return f"{name}: {text}" if text else name
 
 
 def _sanitize(error: str) -> str:

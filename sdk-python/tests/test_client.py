@@ -56,6 +56,13 @@ def test_get_failed_job_with_empty_error() -> None:
     assert found.result is MISSING
 
 
+@pytest.mark.parametrize("state", ["queued", "running", "succeeded", "failed"])
+def test_result_and_error_are_read_only_in_their_state(state: str) -> None:
+    found = FakeServer(ok(state, result=1, error="boom")).client().get(JOB_ID)
+    assert found.result == (1 if state == "succeeded" else MISSING)
+    assert found.error == ("boom" if state == "failed" else None)
+
+
 def test_unknown_response_fields_are_ignored() -> None:
     assert FakeServer(ok(priority=3)).client().get(JOB_ID).id == JOB_ID
 
@@ -90,6 +97,7 @@ def test_api_error_carries_status_code_and_message(call: Callable[[Client], Any]
         call(server.client())
     exc = caught.value
     assert (exc.status, exc.code, exc.message) == (409, "invalid_state", "about invalid_state")
+    assert len(server.requests) == 1
 
 
 def test_unknown_error_code_keeps_the_status() -> None:
@@ -98,18 +106,22 @@ def test_unknown_error_code_keeps_the_status() -> None:
     assert (caught.value.status, caught.value.code) == (429, "slow_down")
 
 
-@every_call
-@pytest.mark.parametrize("status", [414, 500, 503])
-@pytest.mark.parametrize("body", [b"", b"<html>", b"[]", b"\xff", b'{"code": 1, "message": ""}'])
-def test_error_without_contract_body(
-    call: Callable[[Client], Any], status: int, body: bytes
-) -> None:
-    server = FakeServer(httpx.Response(status, content=body))
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (414, b""),
+        (500, b""),
+        (502, b"<html>"),
+        (503, b"[]"),
+        (500, b"\xff"),
+        (500, b'{"code": 1, "message": ""}'),
+    ],
+)
+def test_error_without_contract_body(status: int, body: bytes) -> None:
     with pytest.raises(ApiError) as caught:
-        call(server.client())
+        FakeServer(httpx.Response(status, content=body)).client().get(JOB_ID)
     assert (caught.value.status, caught.value.code) == (status, None)
     assert caught.value.message
-    assert len(server.requests) == 1
 
 
 @every_call
@@ -129,6 +141,8 @@ def test_malformed_success_is_an_api_error(call: Callable[[Client], Any], body: 
         job("paused"),
         job("succeeded"),
         job("failed"),
+        job("failed", error=None),
+        job("failed", error=1),
         {k: v for k, v in job().items() if k != "payload"},
     ],
 )
@@ -238,11 +252,72 @@ def test_value_that_is_not_json_is_rejected_without_a_request(value: Any) -> Non
 
 
 @pytest.mark.parametrize(
-    "url", ["", "localhost:8080", "ftp://host", "http://", "http://h:99999", "http://h:x"]
+    "url",
+    [
+        "",
+        "localhost:8080",
+        "ftp://host",
+        "http://",
+        "http://h:99999",
+        "http://h:x",
+        "http://a..b",
+        f"http://{'a' * 64}.test",
+        "http://xn--/",
+    ],
 )
 def test_invalid_base_url_is_rejected(url: str) -> None:
     with pytest.raises(UsageError):
         Client(url)
+
+
+@pytest.mark.parametrize("url", ["http://[::1]:8080", "http://bücher.test", "http://a_b.test."])
+def test_unusual_but_valid_base_url_is_accepted(url: str) -> None:
+    Client(url).close()
+
+
+@every_call
+def test_closed_client_is_a_usage_error(call: Callable[[Client], Any]) -> None:
+    server = FakeServer()
+    client = server.client()
+    client.close()
+    with pytest.raises(UsageError, match="closed"):
+        call(client)
+    assert server.requests == []
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("ALL_PROXY", "socks5://127.0.0.1:1"),  # socksio is not a dependency.
+        ("ALL_PROXY", "ftp://127.0.0.1:1"),
+        ("SSL_CERT_FILE", "/does/not/exist"),
+    ],
+)
+def test_invalid_environment_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(UsageError):
+        Client()
+
+
+def test_invalid_proxy_host_is_a_usage_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTP_PROXY", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("http_proxy", "http://a..b:1")
+    with Client("http://taskq.test") as client, pytest.raises(UsageError):
+        client.health()
+
+
+def test_serialization_error_that_cannot_be_printed(unprintable: type[Exception]) -> None:
+    class Broken(dict[str, int]):
+        def items(self) -> Any:
+            raise unprintable
+
+    server = FakeServer()
+    with pytest.raises(UsageError, match="Unprintable"):
+        server.client().complete(JOB_ID, Broken(a=1))
+    assert server.requests == []
 
 
 def test_errors_share_a_base_class_and_can_be_pickled() -> None:

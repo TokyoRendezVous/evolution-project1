@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import signal
@@ -102,13 +103,17 @@ def test_handler_exception_is_reported_and_the_worker_continues() -> None:
     assert reports(sent) == [(FAIL, {"error": "ValueError: boom"})] * 2
 
 
-def test_exception_that_cannot_be_printed_is_reported() -> None:
-    class Unprintable(Exception):
-        def __str__(self) -> str:
-            raise RuntimeError
-
+def test_cancelled_error_is_an_ordinary_failure() -> None:
     def handler(_: Job) -> None:
-        raise Unprintable
+        raise asyncio.CancelledError
+
+    sent = run(handler, ok(), ok("failed", error=""), ok(), ok("failed", error=""))
+    assert reports(sent) == [(FAIL, {"error": "CancelledError"})] * 2
+
+
+def test_exception_that_cannot_be_printed_is_reported(unprintable: type[Exception]) -> None:
+    def handler(_: Job) -> None:
+        raise unprintable
 
     sent = run(handler, ok(), ok("failed", error=""))
     assert reports(sent) == [(FAIL, {"error": "Unprintable"})]
@@ -153,6 +158,16 @@ def test_unserializable_result_is_reported_as_failure(result: Any) -> None:
     [(path, body)] = reports(run(lambda _: result, ok(), ok("failed", error="")))
     assert path == FAIL
     assert body["error"].startswith("result could not be reported: ")
+
+
+def test_result_whose_serialization_error_cannot_be_printed(unprintable: type[Exception]) -> None:
+    class Broken(dict[str, int]):
+        def items(self) -> Any:
+            raise unprintable
+
+    [(path, body)] = reports(run(lambda _: Broken(a=1), ok(), ok("failed", error="")))
+    assert path == FAIL
+    assert body["error"].endswith(": Unprintable")
 
 
 @pytest.mark.parametrize(

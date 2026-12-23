@@ -39,7 +39,7 @@ class Job:
 
     @classmethod
     def _from_json(cls, body: Any) -> Self:
-        """Build a job from a response body, ignoring unknown fields.
+        """Build a job from a response body, ignoring fields that are unknown or not for its state.
 
         Raise ValueError if the body breaks the contract.
         """
@@ -62,6 +62,6 @@ class Job:
             type=body["type"],
             state=state,
             payload=body["payload"],
-            result=body.get("result", MISSING),
-            error=body.get("error"),
+            result=body["result"] if state == "succeeded" else MISSING,
+            error=body["error"] if state == "failed" else None,
         )
