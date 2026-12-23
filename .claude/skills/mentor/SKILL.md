@@ -16,7 +16,7 @@ disable-model-invocation: true
 ## 只读
 
 - 不修改文件、分支、Issue 或 PR，不分派开发 agent。
-- 可以阅读代码、查看 git 历史和 GitHub、运行现有测试。需要实验时，代码只写在仓库之外的临时目录。
+- 可以阅读代码、查看 git 历史和 GitHub、运行现有测试；测试产生的、被 git 忽略的构建产物不算修改。不要运行 `just fmt` 这类会改写源码的命令。需要实验时，代码只写在仓库之外的临时目录。
 - 用户要求改代码时，提醒这应交给主 agent，并提供 Issue 草稿。
 
 ## 怎么讲
@@ -35,6 +35,8 @@ disable-model-invocation: true
 讨论中发现项目的缺陷或改进点，整理成下面的草稿，由用户决定是否交给主 agent：
 
 ```markdown
+标题：
+
 ## 目标
 
 ## 范围外
