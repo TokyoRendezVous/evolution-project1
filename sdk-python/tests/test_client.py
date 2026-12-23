@@ -91,12 +91,15 @@ def test_fail() -> None:
 
 
 @every_call
-def test_api_error_carries_status_code_and_message(call: Callable[[Client], Any]) -> None:
-    server = FakeServer(error(409, "invalid_state"))
+@pytest.mark.parametrize(("status", "code"), [(409, "invalid_state"), (503, "unavailable")])
+def test_api_error_carries_status_code_and_message(
+    call: Callable[[Client], Any], status: int, code: str
+) -> None:
+    server = FakeServer(error(status, code))
     with pytest.raises(ApiError) as caught:
         call(server.client())
     exc = caught.value
-    assert (exc.status, exc.code, exc.message) == (409, "invalid_state", "about invalid_state")
+    assert (exc.status, exc.code, exc.message) == (status, code, f"about {code}")
     assert len(server.requests) == 1
 
 
