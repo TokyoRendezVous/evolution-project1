@@ -315,9 +315,16 @@ fn errors_without_an_error_body_are_reported_and_not_retried() {
         ] {
             let server = FakeServer::start(status, body);
             let output = taskq(&server.url, args);
+            let warning = if action == "submit" && status.starts_with('5') {
+                format!("{MAYBE_CREATED}: ")
+            } else {
+                String::new()
+            };
             assert_eq!(
                 assert_failure(&output),
-                format!("error: failed to {action} job: server returned {status}: {detail}\n")
+                format!(
+                    "error: failed to {action} job: {warning}server returned {status}: {detail}\n"
+                )
             );
             server.only_request();
         }
@@ -383,11 +390,31 @@ fn submit_warns_when_the_server_stops_reading_the_body() {
 }
 
 #[test]
-fn submit_warns_when_the_created_job_cannot_be_read() {
-    let server =
-        FakeServer::start_raw(b"HTTP/1.1 201 Created\r\nContent-Length: 100\r\n\r\n{}".to_vec());
-    let stderr = assert_failure(&taskq(&server.url, &["submit", "t", "--payload", "1"]));
-    assert!(stderr.contains(MAYBE_CREATED), "{stderr}");
+fn submit_warns_unless_the_response_rules_out_a_created_job() {
+    for (response, warns) in [
+        ("201 Created\r\nContent-Length: 100\r\n\r\n{}", true),
+        ("201 Created\r\nContent-Length: 0\r\n\r\n", true),
+        ("201 Created\r\nContent-Length: 6\r\n\r\n<html>", true),
+        ("201 Created\r\nContent-Length: 4\r\n\r\nnull", true),
+        ("nonsense\r\n\r\n", true),
+        ("302 Found\r\nContent-Length: 0\r\n\r\n", true),
+        (
+            "500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+            true,
+        ),
+        ("502 Bad Gateway\r\nContent-Length: 0\r\n\r\n", true),
+        ("504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n", true),
+        ("400 Bad Request\r\nContent-Length: 0\r\n\r\n", false),
+        ("413 Content Too Large\r\nContent-Length: 0\r\n\r\n", false),
+    ] {
+        let server = FakeServer::start_raw(format!("HTTP/1.1 {response}").into_bytes());
+        let stderr = assert_failure(&taskq(&server.url, &["submit", "t", "--payload", "1"]));
+        assert_eq!(
+            stderr.contains(MAYBE_CREATED),
+            warns,
+            "{response}: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -414,7 +441,7 @@ fn unreachable_server_is_an_error() {
     );
 
     // Nothing was sent, so there is no doubt about whether the job exists.
-    for server in ["http://127.0.0.1:1", "http://taskq.invalid"] {
+    for server in ["http://127.0.0.1:1", "ftp://127.0.0.1", "nonsense"] {
         let stderr = assert_failure(&taskq(server, &["submit", "t", "--payload", "1"]));
         assert!(stderr.contains("/v1/jobs failed: "), "{stderr}");
         assert!(!stderr.contains(MAYBE_CREATED), "{stderr}");
@@ -423,8 +450,8 @@ fn unreachable_server_is_an_error() {
 
 #[test]
 fn closed_stdout_is_an_error_not_a_panic() {
-    let server = FakeServer::start("200 OK", JOB);
-    let mut child = command(&server.url, &["get", "abc"]);
+    let server = FakeServer::start("201 Created", JOB);
+    let mut child = command(&server.url, &["submit", "t", "--payload", "1"]);
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let output = child
@@ -435,7 +462,10 @@ fn closed_stdout_is_an_error_not_a_panic() {
         .wait_with_output()
         .unwrap();
     let stderr = assert_failure(&output);
-    assert!(stderr.contains("could not write to stdout"), "{stderr}");
+    assert!(
+        stderr.contains("the job was created: could not write to stdout"),
+        "{stderr}"
+    );
 }
 
 #[test]

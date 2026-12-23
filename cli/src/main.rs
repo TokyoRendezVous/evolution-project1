@@ -92,37 +92,35 @@ fn submit(agent: &Agent, server: &str, job_type: &str, payload: &str) -> Result<
     let body = format!(r#"{{"type":{job_type},"payload":{payload}}}"#);
 
     let url = jobs_url(server);
-    agent
+    let response = agent
         .post(&url)
         .content_type("application/json")
-        .send(&body)
+        .send(&body);
+    let surely_not_created = match &response {
+        // Redirects are not in the contract, so one says nothing about the job.
+        Ok(response) => response.status().is_client_error(),
+        Err(err) => was_never_sent(err),
+    };
+    let job = response
         .with_context(|| format!("request to {url} failed"))
-        .and_then(read_job)
-        .map_err(|err| match err.downcast_ref() {
-            Some(cause) if may_have_been_sent(cause) => {
-                err.context("the job may still have been created")
-            }
-            _ => err,
-        })
+        .and_then(read_job);
+    if surely_not_created {
+        job
+    } else {
+        job.context("the job may still have been created")
+    }
 }
 
-/// Whether the server may have received the request despite this error.
-fn may_have_been_sent(err: &ureq::Error) -> bool {
+/// Whether this error proves that the request did not reach the server.
+fn was_never_sent(err: &ureq::Error) -> bool {
     match err {
-        ureq::Error::Timeout(timeout) => !matches!(timeout, Timeout::Resolve | Timeout::Connect),
-        // Other kinds, such as a refused connection or a failed lookup, happen while connecting.
-        ureq::Error::Io(err) => matches!(
-            err.kind(),
-            ErrorKind::BrokenPipe
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::ConnectionReset
-                | ErrorKind::TimedOut
-                | ErrorKind::UnexpectedEof
-        ),
-        // The server answered, but not in a way that can be read.
-        ureq::Error::Protocol(_)
-        | ureq::Error::LargeResponseHeader(..)
-        | ureq::Error::BodyExceedsLimit(_) => true,
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) | ureq::Error::HostNotFound => true,
+        ureq::Error::Timeout(timeout) => matches!(timeout, Timeout::Resolve | Timeout::Connect),
+        ureq::Error::Io(err) => {
+            err.kind() == ErrorKind::ConnectionRefused
+                // The standard library has no stable error kind for failed lookups.
+                || err.to_string().starts_with("failed to lookup address")
+        }
         _ => false,
     }
 }
@@ -236,7 +234,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::Health => health(&cli.server),
         Command::Submit { job_type, payload } => submit(&agent, &cli.server, job_type, payload)
-            .and_then(|job| print_line(&job))
+            .and_then(|job| print_line(&job).context("the job was created"))
             .context("failed to submit job"),
         Command::Get { id } => get(&agent, &cli.server, id)
             .and_then(|job| print_line(&job))
@@ -290,9 +288,22 @@ mod tests {
     }
 
     #[test]
-    fn connect_timeouts_mean_the_request_was_not_sent() {
-        for timeout in [Timeout::Resolve, Timeout::Connect] {
-            assert!(!may_have_been_sent(&ureq::Error::Timeout(timeout)));
+    fn only_errors_before_sending_prove_the_job_was_not_created() {
+        let lookup = "failed to lookup address information: Name or service not known";
+        for err in [
+            ureq::Error::Timeout(Timeout::Resolve),
+            ureq::Error::Timeout(Timeout::Connect),
+            ureq::Error::HostNotFound,
+            io::Error::other(lookup).into(),
+        ] {
+            assert!(was_never_sent(&err), "{err}");
+        }
+        for err in [
+            ureq::Error::Timeout(Timeout::Global),
+            io::Error::from(ErrorKind::HostUnreachable).into(),
+            io::Error::from(ErrorKind::NetworkUnreachable).into(),
+        ] {
+            assert!(!was_never_sent(&err), "{err}");
         }
     }
 }
