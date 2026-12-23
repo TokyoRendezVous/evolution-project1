@@ -2,21 +2,42 @@
 
 #include <utility>
 
-#include "core/job_id.hpp"
-
 namespace taskq {
+
+JobQueue::JobQueue(std::function<std::string()> generate_id)
+    : generate_id_(std::move(generate_id)) {}
 
 Job JobQueue::submit(std::string type, std::string payload) {
   Job job;
-  job.id = generate_job_id();
   job.type = std::move(type);
   job.payload = std::move(payload);
+  do {
+    job.id = generate_id_();
+  } while (!try_add(job));
+  return job;
+}
+
+bool JobQueue::try_add(const Job& job) {
   Job stored = job;
+  std::list<QueuedJob> entry;
+  entry.push_back({0, job.id});
 
   const std::lock_guard lock(mutex_);
-  queued_by_type_[job.type].push_back({next_sequence_++, job.id});
-  jobs_.emplace(job.id, std::move(stored));
-  return job;
+  const auto [stored_it, inserted] = jobs_.try_emplace(job.id, std::move(stored));
+  if (!inserted) return false;
+
+  auto queue_it = queued_by_type_.end();
+  try {
+    queue_it = queued_by_type_.try_emplace(job.type).first;
+  } catch (...) {
+    jobs_.erase(stored_it);
+    throw;
+  }
+
+  // Nothing below can throw: splicing moves the node that was allocated above.
+  entry.front().sequence = next_sequence_++;
+  queue_it->second.splice(queue_it->second.end(), entry);
+  return true;
 }
 
 std::optional<Job> JobQueue::claim(const std::vector<std::string>& types) {
@@ -35,10 +56,14 @@ std::optional<Job> JobQueue::claim(const std::vector<std::string>& types) {
   if (oldest == queued_by_type_.end()) return std::nullopt;
 
   Job& job = jobs_.at(oldest->second.front().id);
+  Job claimed = job;
+  claimed.state = JobState::kRunning;
+
+  // Nothing below can throw.
+  job.state = JobState::kRunning;
   oldest->second.pop_front();
   if (oldest->second.empty()) queued_by_type_.erase(oldest);
-  job.state = JobState::kRunning;
-  return job;
+  return claimed;
 }
 
 std::optional<FinishAttempt> JobQueue::complete(const std::string& id, std::string result) {
@@ -63,10 +88,16 @@ std::optional<FinishAttempt> JobQueue::finish(const std::string& id, JobState st
   if (it == jobs_.end()) return std::nullopt;
 
   Job& job = it->second;
-  if (job.state != JobState::kRunning) return FinishAttempt{false, job};
+  FinishAttempt attempt{false, job};
+  if (job.state != JobState::kRunning) return attempt;
+  attempt.finished = true;
+  attempt.job.state = state;
+  attempt.job.*field = value;
+
+  // Nothing below can throw.
   job.state = state;
   job.*field = std::move(value);
-  return FinishAttempt{true, job};
+  return attempt;
 }
 
 }  // namespace taskq

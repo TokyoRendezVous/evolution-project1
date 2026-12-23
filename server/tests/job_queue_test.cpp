@@ -2,13 +2,18 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <latch>
 #include <map>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "allocation_failure.hpp"
 
 namespace taskq {
 namespace {
@@ -20,6 +25,33 @@ void expect_same_job(const Job& actual, const Job& expected) {
   EXPECT_EQ(actual.payload, expected.payload);
   EXPECT_EQ(actual.result, expected.result);
   EXPECT_EQ(actual.error, expected.error);
+}
+
+// Long enough that std::string must allocate, so that copying can fail.
+std::string long_text(const std::string& text) { return text + std::string(64, '-'); }
+
+// Runs `attempt(n)` for n = 0, 1, ... until it returns true, meaning that its operation succeeded
+// although the allocation after the first n would have failed.
+void fail_each_allocation(const std::function<bool(int)>& attempt) {
+  int n = 0;
+  while (!attempt(n)) {
+    ASSERT_FALSE(::testing::Test::HasFailure()) << "allocation " << n;
+    ASSERT_LT(++n, 1000);
+  }
+  // Otherwise nothing was tested.
+  EXPECT_GT(n, 0);
+}
+
+// Returns false if the operation ran out of memory.
+template <typename Operation>
+bool succeeds_with_allocations(int allowed, const Operation& operation) {
+  const FailAllocationsAfter guard(allowed);
+  try {
+    operation();
+    return true;
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
 }
 
 TEST(JobQueueTest, SubmitCreatesQueuedJob) {
@@ -214,6 +246,153 @@ TEST(JobQueueTest, ConcurrentReportsFinishJobOnce) {
     }
     for (auto& thread : threads) thread.join();
     EXPECT_EQ(finished, 1);
+  }
+}
+
+TEST(JobQueueTest, SubmitRetriesWhenIdIsTaken) {
+  const std::vector<std::string> ids = {"x", "x", "x", "y"};
+  std::size_t next = 0;
+  JobQueue queue([&] { return ids.at(next++); });
+  EXPECT_EQ(queue.submit("a", "1").id, "x");
+  EXPECT_EQ(queue.submit("b", "2").id, "y");
+  EXPECT_EQ(queue.get("x")->payload, "1");
+  EXPECT_EQ(queue.claim({"a", "b"})->id, "x");
+  EXPECT_EQ(queue.claim({"a", "b"})->id, "y");
+  EXPECT_FALSE(queue.claim({"a", "b"}));
+}
+
+TEST(JobQueueTest, SubmitOutOfMemoryChangesNothing) {
+  const std::string type = long_text("type");
+  const std::string payload = long_text("payload");
+  // Vary the number of earlier jobs so that some submissions make the hash tables grow, and
+  // their type so that the submission sometimes needs a new per-type queue.
+  for (const auto& earlier_type : {type, long_text("other")}) {
+    for (int earlier = 0; earlier < 15; ++earlier) {
+      SCOPED_TRACE(earlier);
+      fail_each_allocation([&](int allowed) {
+        int next_id = 0;
+        JobQueue queue([&] { return long_text(std::to_string(next_id++)); });
+        std::vector<std::string> expected;
+        for (int i = 0; i < earlier; ++i) expected.push_back(queue.submit(earlier_type, "1").id);
+
+        const bool succeeded =
+            succeeds_with_allocations(allowed, [&] { queue.submit(type, payload); });
+        const std::string id = long_text(std::to_string(earlier));
+        EXPECT_EQ(queue.get(id).has_value(), succeeded);
+        if (succeeded) expected.push_back(id);
+
+        // The queue must still work, and contain exactly the expected jobs.
+        expected.push_back(queue.submit(type, payload).id);
+        for (const auto& expected_id : expected) {
+          const auto job = queue.claim({type, earlier_type});
+          EXPECT_TRUE(job && job->id == expected_id);
+        }
+        EXPECT_FALSE(queue.claim({type, earlier_type}));
+        return succeeded;
+      });
+    }
+  }
+}
+
+TEST(JobQueueTest, ClaimOutOfMemoryChangesNothing) {
+  const std::vector<std::string> types = {long_text("type")};
+  // With one job, claiming it also removes the per-type queue.
+  for (int count = 1; count <= 2; ++count) {
+    SCOPED_TRACE(count);
+    fail_each_allocation([&](int allowed) {
+      JobQueue queue;
+      std::vector<Job> jobs;
+      for (int i = 0; i < count; ++i) jobs.push_back(queue.submit(types[0], long_text("1")));
+
+      const bool succeeded = succeeds_with_allocations(allowed, [&] { queue.claim(types); });
+      if (!succeeded) {
+        for (const auto& job : jobs) {
+          expect_same_job(*queue.get(job.id), job);
+          const auto claimed = queue.claim(types);
+          EXPECT_TRUE(claimed && claimed->id == job.id);
+        }
+        EXPECT_FALSE(queue.claim(types));
+      }
+      return succeeded;
+    });
+  }
+}
+
+TEST(JobQueueTest, FinishOutOfMemoryChangesNothing) {
+  const std::string value = long_text("value");
+  for (const auto method : {&JobQueue::complete, &JobQueue::fail}) {
+    fail_each_allocation([&](int allowed) {
+      JobQueue queue;
+      const std::string id = queue.submit("a", long_text("1")).id;
+      const auto running = queue.claim({"a"});
+
+      const bool succeeded =
+          succeeds_with_allocations(allowed, [&] { (queue.*method)(id, value); });
+      if (!succeeded) {
+        expect_same_job(*queue.get(id), *running);
+        const auto attempt = (queue.*method)(id, value);
+        EXPECT_TRUE(attempt && attempt->finished);
+      }
+      return succeeded;
+    });
+  }
+}
+
+TEST(JobQueueTest, ConcurrentReadsSeeConsistentJobs) {
+  constexpr int kWriters = 4;
+  constexpr int kReaders = 4;
+  constexpr int kJobsPerWriter = 500;
+  // Large values take longer to copy, which makes a missing lock more likely to be noticed.
+  const std::string payload(4096, 'p');
+  const std::string outcome(4096, 'o');
+
+  std::atomic<int> ids = 0;
+  JobQueue queue([&ids] { return std::to_string(ids++); });
+  std::atomic<int> writers_left = kWriters;
+  std::latch start(kWriters + kReaders);
+  std::vector<std::thread> threads;
+
+  for (int w = 0; w < kWriters; ++w) {
+    threads.emplace_back([&] {
+      start.arrive_and_wait();
+      for (int i = 0; i < kJobsPerWriter; ++i) {
+        queue.submit("a", payload);
+        // Every writer submits before it claims, so there is always a job left for it.
+        const auto job = queue.claim({"a"});
+        EXPECT_TRUE(job);
+        if (!job) break;
+        const auto attempt =
+            i % 2 == 0 ? queue.complete(job->id, outcome) : queue.fail(job->id, outcome);
+        EXPECT_TRUE(attempt && attempt->finished);
+      }
+      --writers_left;
+    });
+  }
+  for (int r = 0; r < kReaders; ++r) {
+    threads.emplace_back([&] {
+      start.arrive_and_wait();
+      while (writers_left > 0) {
+        // The newest jobs are the ones being changed.
+        const int newest = ids;
+        for (int i = std::max(0, newest - kWriters); i <= newest; ++i) {
+          const std::string id = std::to_string(i);
+          const auto job = queue.get(id);
+          if (!job) continue;
+          EXPECT_EQ(job->id, id);
+          EXPECT_EQ(job->type, "a");
+          EXPECT_TRUE(job->payload == payload);
+          EXPECT_TRUE(job->result == (job->state == JobState::kSucceeded ? outcome : ""));
+          EXPECT_TRUE(job->error == (job->state == JobState::kFailed ? outcome : ""));
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+
+  for (int i = 0; i < kWriters * kJobsPerWriter; ++i) {
+    const auto job = queue.get(std::to_string(i));
+    ASSERT_TRUE(job);
+    EXPECT_TRUE(job->state == JobState::kSucceeded || job->state == JobState::kFailed);
   }
 }
 

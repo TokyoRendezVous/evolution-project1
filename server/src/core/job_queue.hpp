@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <deque>
+#include <functional>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "core/job.hpp"
+#include "core/job_id.hpp"
 
 namespace taskq {
 
@@ -20,9 +22,13 @@ struct FinishAttempt {
   Job job;
 };
 
-// An in-memory job queue. All methods are thread-safe and return copies.
+// An in-memory job queue. All methods are thread-safe and return copies. If a method throws, for
+// example because memory runs out, the queue is unchanged.
 class JobQueue {
  public:
+  // The id generator is called without holding the lock, possibly by several threads at once.
+  explicit JobQueue(std::function<std::string()> generate_id = generate_job_id);
+
   // Adds a queued job with a new random id.
   Job submit(std::string type, std::string payload);
 
@@ -43,14 +49,18 @@ class JobQueue {
     std::string id;
   };
 
+  // Returns false, without adding the job, if its id is taken.
+  bool try_add(const Job& job);
+
   std::optional<FinishAttempt> finish(const std::string& id, JobState state,
                                       std::string Job::* field, std::string value);
 
+  const std::function<std::string()> generate_id_;
   mutable std::mutex mutex_;
   std::uint64_t next_sequence_ = 0;
   std::unordered_map<std::string, Job> jobs_;
   // Queued jobs by type, oldest first. A type without queued jobs has no entry.
-  std::unordered_map<std::string, std::deque<QueuedJob>> queued_by_type_;
+  std::unordered_map<std::string, std::list<QueuedJob>> queued_by_type_;
 };
 
 }  // namespace taskq
