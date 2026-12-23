@@ -1,0 +1,9 @@
+# Changelog
+
+格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循语义化版本。
+
+## [Unreleased]
+
+### Added
+
+- 工程骨架：C++ 服务端、Python SDK、Rust 命令行工具，以及 `/healthz`。

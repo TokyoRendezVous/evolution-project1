@@ -1,0 +1,7 @@
+services:
+  taskq:
+    image: ghcr.io/tokyorendezvous/evolution-project1:${TASKQ_VERSION:?set TASKQ_VERSION, e.g. 0.1.0}
+    init: true
+    ports:
+      # No authentication yet, so do not expose this beyond loopback.
+      - "127.0.0.1:8080:8080"

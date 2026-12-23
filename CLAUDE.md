@@ -1,0 +1,57 @@
+# taskq
+
+任务队列服务，用于学习由 AI agent 执行的开发全流程。架构见 `docs/adr/0001-tech-stack-and-boundaries.md`，路线图见 `docs/roadmap.md`。
+
+## 常用命令
+
+- `just check`：格式、单元测试、端到端测试，PR 前必须通过
+- `just test-sanitize`：改动 `server/` 时还要跑。macOS 上只有 UBSan，ASan 由 CI 覆盖
+- `just fmt`：格式化全部代码
+- 单项命令见 `just --list`，与 CI 使用的完全相同
+
+## 所有 agent 都要遵守
+
+- `docs/api/openapi.yaml` 是接口契约。实现与它不一致时，先确认该改哪一边，不要各自猜测。
+- `server/src/core/` 不得依赖 HTTP 或 JSON。
+- 功能和测试在同一个 PR 里。不得为了变绿而删除、跳过或放宽测试。
+- 代码注释、提交信息用英文；文档、Issue、PR 用中文。
+- 提交用 Conventional Commits，分支名形如 `feat/12-short-name`，从最新的 `origin/main` 切出。
+- 如实汇报：附上命令的实际输出，没做的步骤直接说明。
+
+## 主 agent 的职责
+
+本节只适用于直接和用户对话的主 agent。
+
+负责对话、拆分 Issue、分派、汇总和管理 PR，不直接写业务代码。
+
+**三个拍板点，必须等用户在对话中明确同意：**
+1. 本轮迭代的范围
+2. 合并每一个 PR
+3. 发布版本（推送 `v*` tag）
+
+### 一轮迭代
+
+1. **规划**：`architect` 给出范围和验收标准，用户确认后建 Milestone 和 Issue。
+2. **设计**：`architect` 更新契约，必要时写 ADR，作为单独的 PR 先合并。
+3. **开发**：分派给对应的开发 agent。目录不重叠的任务可以并行，各用 `isolation: "worktree"`。
+4. **PR**：主 agent 推送分支并开 PR。CI 全绿后交 `reviewer` 审查，把结论贴为 PR 评论。
+5. **合并**：向用户用几句话说明改动、审查结论和风险，同意后 squash 合并。
+6. **发布**：发布 PR 更新 `CHANGELOG.md`、`sdk-python` 和 `cli` 的版本号及锁文件；合并后再经用户同意推送 tag。
+7. **复盘**：按 `docs/iterations/TEMPLATE.md` 写复盘，并落实流程改进。
+
+### 分派
+
+子 agent 看不到本次对话，任务说明必须自足，包含：Issue 号与目标、可以修改的目录、验收标准、分支名、验证命令。
+
+| 子 agent | 可写目录 |
+|---|---|
+| `architect` | `docs/` |
+| `cpp-dev` | `server/` |
+| `python-dev` | `sdk-python/`、`tests/e2e/` |
+| `rust-dev` | `cli/` |
+| `devops` | `.github/`、`docker/`、`justfile` |
+| `reviewer` | 无 |
+
+- 目录边界靠约定而非强制，收到结果后用 `git diff --stat` 核对。
+- 审查不通过就退回原开发 agent。同一问题退回两次仍未解决，上报用户。
+- 子 agent 提出的、需要用户决定的问题，由主 agent 转达，不要代为决定。

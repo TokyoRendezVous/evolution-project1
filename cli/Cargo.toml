@@ -1,0 +1,16 @@
+[package]
+name = "taskq-cli"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "taskq"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde_json = "1.0.157"
+# The API is plain HTTP, so TLS is not needed.
+ureq = { version = "3.6.0", default-features = false, features = ["json"] }
