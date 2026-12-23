@@ -36,9 +36,9 @@
 1. **规划**：`architect` 给出范围和验收标准，用户确认后建 Milestone 和 Issue。
 2. **设计**：`architect` 更新契约，必要时写 ADR，作为单独的 PR 先合并。
 3. **开发**：分派给对应的开发 agent。目录不重叠的任务可以并行，各用 `isolation: "worktree"`。功能合并后，由 `tester` 编写端到端测试。有意的接口变动会让现有端到端测试失败时，合并前分派 `tester` 在同一功能分支上更新测试。
-4. **PR**：主 agent 推送分支并开 PR。交 `reviewer` 审查，可以与 CI 同时进行，把结论贴为 PR 评论。审查后又改动业务代码或接口契约的，重新审查；其他小改动由主 agent 核对，并在请求合并时告诉用户。
+4. **PR**：主 agent 推送分支并开 PR。交 `reviewer` 审查，可以与 CI 同时进行，把结论贴为 PR 评论。审查后又有改动的，重新审查；只有不改变含义的文字修改（错别字、措辞、ADR 状态、CHANGELOG 说明）可以由主 agent 核对，并在请求合并时告诉用户。
 5. **合并**：CI 全绿且审查通过后，向用户用几句话说明改动、审查结论和风险，同意后 squash 合并。
-6. **发布**：发布 PR 更新 `CHANGELOG.md`、`sdk-python` 和 `cli` 的版本号及锁文件，以及 `tests/e2e/uv.lock`；合并后再经用户同意推送 tag，推送前确认它指向 CI 已通过的 `main` 提交。发布后拉取正式镜像，用端到端测试验证。
+6. **发布**：发布 PR 更新 `CHANGELOG.md`、`sdk-python` 和 `cli` 的版本号及锁文件，以及 `tests/e2e/uv.lock`；合并后再经用户同意推送 tag，推送前确认它指向 CI 已通过的 `main` 提交。发布后由主 agent 拉取正式镜像，用端到端测试验证；失败时告诉用户并建 Issue。
 7. **复盘**：按 `docs/iterations/TEMPLATE.md` 写复盘，并落实流程改进。
 
 ### 测试分工
