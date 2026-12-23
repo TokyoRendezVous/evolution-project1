@@ -29,13 +29,17 @@ info:
 
     The first check that fails decides the response. A failed request changes nothing.
 
-    1. No operation matches the method and path: 404 `route_not_found`. There is no 405.
+    1. The method is `GET` or `POST`, and no operation matches the method and path: 404
+       `route_not_found`, never 405. Other methods, and paths with a trailing or
+       percent-encoded slash, are unspecified.
     2. The body is larger than 1048576 bytes: 413 `payload_too_large`. Exactly 1048576 is
-       accepted. The server may close the connection without reading the rest of the body.
+       accepted. The server may close the connection without reading the rest of the body, so
+       a client may see a connection error instead of the 413.
     3. The body cannot be parsed: 400 `invalid_json`. This covers an empty body, malformed
-       JSON, invalid UTF-8, unpaired surrogate escapes, numbers too large for a double, and
-       nesting deeper than 100 levels. The outermost value is level 1 if it is an object or
-       array, and each object or array inside another adds one level.
+       JSON, a raw NUL byte anywhere, invalid UTF-8, unpaired surrogate escapes, numbers too
+       large for a double, and nesting deeper than 100 levels. The outermost value is level 1 if
+       it is an object or array, and each object or array inside another adds one level. A
+       leading byte order mark is unspecified.
     4. The body does not match the request schema: 400 `invalid_request`. This covers a body
        that is not an object, a missing field, a wrong type and a violated constraint.
     5. No job has the given id: 404 `job_not_found`.
@@ -53,7 +57,8 @@ info:
 
     `payload` and `result` can be any JSON value, including `null`. The server returns an equal
     value, but not necessarily the same text: whitespace, object key order and number formatting
-    may change. Integers from -2^63 to 2^64-1 are exact; other numbers are stored as doubles.
+    may change. Integers from -2^63 to 2^64-1 written without a fraction or exponent are exact;
+    other numbers are stored as doubles.
     If an object repeats a key, the last value wins.
 servers:
   - url: http://127.0.0.1:8080
@@ -237,8 +242,10 @@ components:
       in: path
       required: true
       description: |
-        A job id. Clients must percent-encode it as a single path segment. A value that is not in
-        the id format gets the same 404 `job_not_found` as an unknown id, never a 400.
+        A job id. Before sending, clients must reject an id that is empty, `.`, `..` or contains
+        `/`; the server's response to these is unspecified. Clients must percent-encode any other
+        id as a single path segment. If no job has it, the response is 404 `job_not_found`, never
+        a 400, even when it is not in the id format.
       schema:
         type: string
   schemas:
@@ -251,7 +258,9 @@ components:
     JobType:
       type: string
       pattern: "^[A-Za-z0-9._-]{1,64}$"
-      description: Names the kind of work. Case-sensitive. Any matching name is accepted.
+      description: |
+        Names the kind of work. Case-sensitive. Any matching name is accepted. The whole string
+        must match: a trailing newline is invalid, although `$` in Python's `re` allows one.
     Job:
       type: object
       description: |
