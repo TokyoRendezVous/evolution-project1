@@ -1,15 +1,25 @@
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::value::RawValue;
-use ureq::Agent;
+use ureq::config::ConfigBuilder;
 use ureq::http::{Response, StatusCode};
+use ureq::typestate::AgentScope;
+use ureq::{Agent, Timeout};
 
 /// Limit for a whole request, from connecting to reading the last byte of the response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Limit for looking up the server and connecting to it. Being shorter than `REQUEST_TIMEOUT`,
+/// it tells apart requests that were never sent.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Limit for a response body. `payload` and `result` can each be close to 1 MiB as submitted,
+/// and together reach about 7.5 MB once the server has reformatted their numbers.
+const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// How much of an unrecognized error body to show.
 const MAX_SNIPPET_CHARS: usize = 200;
@@ -64,15 +74,15 @@ fn jobs_url(server: &str) -> String {
     format!("{}/v1/jobs", server.trim_end_matches('/'))
 }
 
-fn new_agent(timeout: Duration) -> Agent {
+fn agent_config(timeout: Duration) -> ConfigBuilder<AgentScope> {
     Agent::config_builder()
         // Error responses must stay readable: their body says what went wrong.
         .http_status_as_error(false)
         // The API never redirects, and following one would turn a POST into a GET.
         .max_redirects(0)
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(timeout))
-        .build()
-        .into()
 }
 
 fn submit(agent: &Agent, server: &str, job_type: &str, payload: &str) -> Result<String> {
@@ -82,12 +92,39 @@ fn submit(agent: &Agent, server: &str, job_type: &str, payload: &str) -> Result<
     let body = format!(r#"{{"type":{job_type},"payload":{payload}}}"#);
 
     let url = jobs_url(server);
-    let response = agent
+    agent
         .post(&url)
         .content_type("application/json")
         .send(&body)
-        .with_context(|| format!("request to {url} failed"))?;
-    read_job(response)
+        .with_context(|| format!("request to {url} failed"))
+        .and_then(read_job)
+        .map_err(|err| match err.downcast_ref() {
+            Some(cause) if may_have_been_sent(cause) => {
+                err.context("the job may still have been created")
+            }
+            _ => err,
+        })
+}
+
+/// Whether the server may have received the request despite this error.
+fn may_have_been_sent(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Timeout(timeout) => !matches!(timeout, Timeout::Resolve | Timeout::Connect),
+        // Other kinds, such as a refused connection or a failed lookup, happen while connecting.
+        ureq::Error::Io(err) => matches!(
+            err.kind(),
+            ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::TimedOut
+                | ErrorKind::UnexpectedEof
+        ),
+        // The server answered, but not in a way that can be read.
+        ureq::Error::Protocol(_)
+        | ureq::Error::LargeResponseHeader(..)
+        | ureq::Error::BodyExceedsLimit(_) => true,
+        _ => false,
+    }
 }
 
 fn get(agent: &Agent, server: &str, id: &str) -> Result<String> {
@@ -119,7 +156,11 @@ fn encode_job_id(id: &str) -> Result<String> {
 /// Returns the job exactly as the server wrote it, or an error describing the response.
 fn read_job(mut response: Response<ureq::Body>) -> Result<String> {
     let status = response.status();
-    let body = response.body_mut().read_to_vec();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
+        .read_to_vec();
     if !status.is_success() {
         // The status is worth reporting even if the body cannot be read.
         let detail = match body {
@@ -157,12 +198,22 @@ fn describe_error_body(body: &[u8]) -> String {
     if let Ok(error) = serde_json::from_slice::<serde_json::Value>(body)
         && let (Some(code), Some(message)) = (error["code"].as_str(), error["message"].as_str())
     {
-        return format!("{code}: {message}");
+        return escape_control(&format!("{code}: {message}"));
     }
     if body.trim_ascii().is_empty() {
         return "empty response body".to_owned();
     }
     format!("unexpected response body: {}", snippet(body))
+}
+
+/// Escapes control characters, so that a message stays on one line and cannot drive the terminal.
+fn escape_control(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            c if c.is_control() => c.escape_default().to_string(),
+            c => c.to_string(),
+        })
+        .collect()
 }
 
 /// Quotes the start of a body on one line, with control characters escaped.
@@ -181,7 +232,7 @@ fn print_line(line: &str) -> Result<()> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let agent = new_agent(REQUEST_TIMEOUT);
+    let agent: Agent = agent_config(REQUEST_TIMEOUT).build().into();
     let result = match &cli.command {
         Command::Health => health(&cli.server),
         Command::Submit { job_type, payload } => submit(&agent, &cli.server, job_type, payload)
@@ -223,14 +274,25 @@ mod tests {
         // Connections are queued by the OS but never answered.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
-        let agent = new_agent(Duration::from_millis(200));
+        // Proxy variables from the developer's shell must not affect the test.
+        let agent: Agent = agent_config(Duration::from_millis(200))
+            .proxy(None)
+            .build()
+            .into();
 
-        for result in [
-            submit(&agent, &server, "email.send", "null"),
-            get(&agent, &server, "abc"),
-        ] {
-            let message = format!("{:#}", result.unwrap_err());
-            assert!(message.contains("timeout"), "{message}");
+        let message = format!("{:#}", get(&agent, &server, "abc").unwrap_err());
+        assert!(message.contains("timeout"), "{message}");
+
+        let result = submit(&agent, &server, "email.send", "null");
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("timeout"), "{message}");
+        assert!(message.contains("may still have been created"), "{message}");
+    }
+
+    #[test]
+    fn connect_timeouts_mean_the_request_was_not_sent() {
+        for timeout in [Timeout::Resolve, Timeout::Connect] {
+            assert!(!may_have_been_sent(&ureq::Error::Timeout(timeout)));
         }
     }
 }

@@ -9,6 +9,8 @@ use std::time::Duration;
 
 const JOB: &str = r#"{"id":"3f2b","type":"email.send","state":"queued","payload":null}"#;
 
+const MAYBE_CREATED: &str = "the job may still have been created";
+
 struct Request {
     line: String,
     headers: String,
@@ -187,6 +189,16 @@ fn payload_is_sent_and_printed_unchanged() {
 }
 
 #[test]
+fn large_responses_are_accepted() {
+    let job = format!(r#"{{"payload":"{}"}}"#, "x".repeat(8_000_000));
+    let server = FakeServer::start("200 OK", job.as_str());
+    let output = taskq(&server.url, &["get", "abc"]);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    // Not assert_eq, which would print megabytes on failure.
+    assert!(output.stdout == format!("{job}\n").into_bytes());
+}
+
+#[test]
 fn submit_rejects_invalid_json_before_sending() {
     for payload in ["", "{", "{'a': 1}", "hello", "1 2", "NaN", "\"\n\""] {
         let stderr = rejected_before_request(&["submit", "t", "--payload", payload]);
@@ -265,6 +277,20 @@ fn server_errors_are_reported_on_stderr() {
 }
 
 #[test]
+fn control_characters_in_server_messages_are_escaped() {
+    let server = FakeServer::start(
+        "400 Bad Request",
+        r#"{"code":"invalid_request","message":"é任务 \"a\"\n\u001b[31mred\u009b"}"#,
+    );
+    let stderr = assert_failure(&taskq(&server.url, &["get", "abc"]));
+    assert_eq!(
+        stderr,
+        "error: failed to get job: server returned 400 Bad Request: \
+         invalid_request: é任务 \"a\"\\n\\u{1b}[31mred\\u{9b}\n"
+    );
+}
+
+#[test]
 fn errors_without_an_error_body_are_reported_and_not_retried() {
     let long = "x".repeat(1000);
     let truncated = format!("unexpected response body: \"{}\"...", "x".repeat(200));
@@ -332,8 +358,36 @@ fn lost_response_is_an_error_and_not_retried() {
         let server = FakeServer::start_raw(Vec::new());
         let stderr = assert_failure(&taskq(&server.url, args));
         assert!(stderr.contains("/v1/jobs"), "{stderr}");
+        assert_eq!(
+            stderr.contains(MAYBE_CREATED),
+            args[0] == "submit",
+            "{stderr}"
+        );
         server.only_request();
     }
+}
+
+#[test]
+fn submit_warns_when_the_server_stops_reading_the_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.read_exact(&mut [0]).unwrap();
+    });
+    // Close to the longest single argument that Linux allows.
+    let payload = format!("\"{}\"", "x".repeat(120_000));
+    let stderr = assert_failure(&taskq(&url, &["submit", "t", "--payload", &payload]));
+    assert!(stderr.contains(MAYBE_CREATED), "{stderr}");
+    server.join().unwrap();
+}
+
+#[test]
+fn submit_warns_when_the_created_job_cannot_be_read() {
+    let server =
+        FakeServer::start_raw(b"HTTP/1.1 201 Created\r\nContent-Length: 100\r\n\r\n{}".to_vec());
+    let stderr = assert_failure(&taskq(&server.url, &["submit", "t", "--payload", "1"]));
+    assert!(stderr.contains(MAYBE_CREATED), "{stderr}");
 }
 
 #[test]
@@ -358,6 +412,13 @@ fn unreachable_server_is_an_error() {
         ),
         "{stderr}"
     );
+
+    // Nothing was sent, so there is no doubt about whether the job exists.
+    for server in ["http://127.0.0.1:1", "http://taskq.invalid"] {
+        let stderr = assert_failure(&taskq(server, &["submit", "t", "--payload", "1"]));
+        assert!(stderr.contains("/v1/jobs failed: "), "{stderr}");
+        assert!(!stderr.contains(MAYBE_CREATED), "{stderr}");
+    }
 }
 
 #[test]
