@@ -21,6 +21,11 @@ class Client:
 
     Nothing is retried. After a `TransportError` from any method except `health` and `get`, the
     server may already have applied the change.
+
+    A client can be shared between threads, because `httpx.Client` can (see
+    https://www.python-httpx.org/api/#client) and the SDK adds no mutable state of its own. A
+    custom `transport` must be thread-safe too. Do not close a client that other threads are
+    still using.
     """
 
     def __init__(
